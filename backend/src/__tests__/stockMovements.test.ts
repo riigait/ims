@@ -10,6 +10,7 @@ jest.mock('../utils/prisma', () => {
       findUnique: jest.fn(),
       create:     jest.fn(),
       update:     jest.fn().mockResolvedValue({}),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       findMany:   jest.fn().mockResolvedValue([]),
       count:      jest.fn().mockResolvedValue(0),
     },
@@ -44,8 +45,13 @@ import prisma from '../utils/prisma';
 const JWT_SECRET = process.env.JWT_SECRET!;
 const DEPT = 'dept-1';
 
-function signToken(userId: string) {
-  return jwt.sign({ userId }, JWT_SECRET, { expiresIn: '1h' });
+function signToken(userId: string, tv = 0) {
+  return jwt.sign({ userId, tv }, JWT_SECRET, {
+    algorithm: 'HS256',
+    expiresIn: '1h',
+    issuer: 'ims-api',
+    audience: 'ims-web',
+  });
 }
 
 const adminUser = {
@@ -159,11 +165,10 @@ describe('PUT /api/stock-movements/:id — lifecycle guards', () => {
     expect(res.status).toBe(200);
   });
 
-  it('allows pending → cancelled status transition', async () => {
+  it('rejects pending → cancelled status transition via PUT (Policy 5.3: must use DELETE /:id)', async () => {
     mockMovFQ().mockResolvedValue(makeMovement('pending'));
-    mockMovUp().mockResolvedValue({ ...makeMovement('cancelled') });
     const res = await put('mvt-pending-1', { status: 'cancelled' });
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(400);
   });
 
   it('returns 400 for an invalid status value', async () => {

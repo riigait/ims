@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import prisma from '../utils/prisma';
+import { logAudit, getRequestMeta } from '../utils/audit';
 
 
 export interface AuthRequest extends Request {
@@ -15,6 +16,18 @@ function getJwtSecret(): string {
   const secret = process.env.JWT_SECRET;
   if (!secret) throw new Error('JWT_SECRET environment variable is not set');
   return secret;
+}
+
+export const JWT_ALGORITHM: jwt.Algorithm = 'HS256';
+export const JWT_ISSUER = 'ims-api';
+export const JWT_AUDIENCE = 'ims-web';
+export const JWT_EXPIRY = '1h';
+
+export interface VerifiedTokenPayload {
+  userId: string;
+  role?: string;
+  departmentId?: string;
+  tv: number;
 }
 
 export { getJwtSecret };
@@ -43,22 +56,48 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
     const bearerToken = req.headers.authorization?.split(' ')[1];
     const cookieToken = req.cookies?.token as string | undefined;
     const token = bearerToken || cookieToken;
-    if (!token) return res.status(401).json({ error: 'No token provided' });
+    if (!token) {
+      void logAudit({ action: 'AUTH_DENIED_401', entityType: 'auth', entityId: req.originalUrl || req.path, changes: { reason: 'no_token' }, ...getRequestMeta(req) });
+      return res.status(401).json({ error: 'No token provided' });
+    }
 
-    const decoded = jwt.verify(token, getJwtSecret()) as { userId: string };
+    const decoded = jwt.verify(token, getJwtSecret(), {
+      algorithms: [JWT_ALGORITHM],
+      issuer: JWT_ISSUER,
+      audience: JWT_AUDIENCE,
+    }) as VerifiedTokenPayload;
+
+    if (typeof decoded.tv !== 'number') {
+      return res.status(401).json({ error: 'Invalid token' });
+    }
+
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },
       select: {
         id: true,
         role: true,
         initialSetupComplete: true,
+        tokenVersion: true,
+        lockedUntil: true,
         adminDepartments: { select: { departmentId: true } },
         staffDepartments: { select: { departmentId: true } },
       },
     });
 
     if (!user) {
+      void logAudit({ action: 'AUTH_DENIED_401', entityType: 'auth', entityId: decoded.userId || 'unknown', changes: { reason: 'user_not_found' }, ...getRequestMeta(req) });
       return res.status(401).json({ error: 'Invalid token' });
+    }
+
+    // Policy 4.3: Reject revoked tokens after logout, password change, or password reset
+    const currentVersion = user.tokenVersion ?? 0;
+    if (decoded.tv !== currentVersion) {
+      return res.status(401).json({ error: 'Session has been revoked. Please log in again.' });
+    }
+
+    // Policy 4.4: Reject tokens belonging to currently locked accounts
+    if (user.lockedUntil && user.lockedUntil > new Date()) {
+      return res.status(401).json({ error: 'Account is temporarily locked' });
     }
 
     req.userId = user.id;
@@ -71,6 +110,7 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
       const isSetupRoute = req.originalUrl.startsWith('/api/auth/complete-initial-setup')
         || req.originalUrl.startsWith('/api/auth/me');
       if (!isSetupRoute) {
+        void logAudit({ userId: user.id, actorRole: user.role, action: 'ACCESS_DENIED_403', entityType: 'auth', entityId: req.originalUrl || req.path, changes: { reason: 'setup_incomplete' }, ...getRequestMeta(req) });
         return res.status(403).json({ error: 'Complete initial setup before continuing' });
       }
     }
@@ -87,6 +127,7 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
       const headerDeptId = asHeaderValue(req.headers['x-department-id']);
       if (headerDeptId && headerDeptId !== 'all-departments') {
         if (!assignedDepartmentIds.includes(headerDeptId)) {
+          void logAudit({ userId: user.id, actorRole: req.userRole, departmentId: headerDeptId, action: 'ACCESS_DENIED_403', entityType: 'department', entityId: headerDeptId, changes: { reason: 'unassigned_department', path: req.originalUrl || req.path }, ...getRequestMeta(req) });
           return res.status(403).json({ error: 'Access denied for selected department' });
         }
         req.departmentId = headerDeptId;
@@ -98,10 +139,12 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
         setAllAssignedDepartments(req, assignedDepartmentIds);
       }
     } else {
+      void logAudit({ userId: user.id, actorRole: req.userRole, action: 'ACCESS_DENIED_403', entityType: 'auth', entityId: req.originalUrl || req.path, changes: { reason: 'unknown_role' }, ...getRequestMeta(req) });
       return res.status(403).json({ error: 'Access denied' });
     }
     next();
   } catch (error) {
+    void logAudit({ action: 'AUTH_DENIED_401', entityType: 'auth', entityId: req.originalUrl || req.path, changes: { reason: 'invalid_token' }, ...getRequestMeta(req) });
     return res.status(401).json({ error: 'Invalid token' });
   }
 };
@@ -147,6 +190,38 @@ export const adminMiddleware = (req: AuthRequest, res: Response, next: NextFunct
   if (req.userRole === 'admin' || req.userRole === 'superadmin') {
     next();
   } else {
+    void logAudit({
+      userId: req.userId,
+      actorRole: req.userRole,
+      departmentId: req.departmentId ?? null,
+      action: 'ACCESS_DENIED_403',
+      entityType: 'admin_route',
+      entityId: req.originalUrl || req.path,
+      changes: { reason: 'admin_required' },
+      ...getRequestMeta(req),
+    });
     return res.status(403).json({ error: 'Access denied' });
   }
+};
+
+/**
+ * Policy 7.1: Validate ?departmentId= query parameters on all read endpoints
+ * against the caller's verified accessibleDepartmentIds so non-superadmin users
+ * cannot pivot into unauthorized departments via query-string injection.
+ */
+export const requireDepartmentScopeOnRead = (req: AuthRequest, res: Response, next: NextFunction) => {
+  if (req.userRole === 'superadmin') {
+    return next();
+  }
+
+  const rawQueryDept = req.query.departmentId;
+  const qDepartmentId = Array.isArray(rawQueryDept) ? String(rawQueryDept[0]) : (rawQueryDept as string | undefined);
+  if (qDepartmentId && qDepartmentId.trim() !== '') {
+    const allowed = req.accessibleDepartmentIds || (req.departmentId ? [req.departmentId] : []);
+    if (!allowed.includes(qDepartmentId)) {
+      return res.status(403).json({ error: 'Access denied for requested department' });
+    }
+  }
+
+  return next();
 };
